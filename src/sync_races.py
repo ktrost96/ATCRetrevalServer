@@ -2,16 +2,16 @@
 
 Flow:
   1. Fetch the full league subsession-ID history from iRacing.
-  2. Ask Supabase which subsessions curated_races already holds.
+  2. Ask Supabase which subsessions curated_rounds already holds.
   3. Pick this run's targets:
-       * missing      — in the iRacing history, absent from curated_races, and
+       * missing      — in the iRacing history, absent from curated_rounds, and
                         not already known to be a non-race (see state/)
        * provisional  — already stored, still `status = 'provisional'`, and
                         started within the refresh window (default 30 days)
      A race a steward has marked `final` is never re-fetched, and neither is an
      old provisional one — iRacing doesn't revise year-old results.
   4. For each target, fetch its results document and curate it (see curate.py).
-  5. Upsert: the curated_races row first, then its curated_race_results rows.
+  5. Upsert: the curated_rounds row first, then its curated_race_results rows.
 
 This sync writes the **baseline only**. `status`, `penalty_points` and
 `adjusted_position` are the web app's, and are deliberately absent from every
@@ -72,7 +72,7 @@ LOG_FILE = LOG_DIR / "sync.log"
 
 # Subsessions proven to have no Race simsession. Roughly a third of this
 # league's history is practice-only, and none of them ever land in
-# curated_races -- so without this note-to-self every run would re-download all
+# curated_rounds -- so without this note-to-self every run would re-download all
 # of them forever. Safe to cache because a completed subsession's structure is
 # immutable; safe to delete, it just costs one slow run to rebuild.
 STATE_DIR = Path(__file__).resolve().parent.parent / "state"
@@ -138,7 +138,7 @@ def write_curated(
 ) -> int:
     """Upsert a batch of curated races, then their driver rows. Returns row count.
 
-    Order matters: curated_race_results has an FK to curated_races, so every
+    Order matters: curated_race_results has an FK to curated_rounds, so every
     parent in this batch must land before any child referencing it.
     """
     if not pending:
@@ -154,7 +154,7 @@ def write_curated(
             race["season_id"] = season_id
         normalized_pending.append((race, rows))
 
-    supabase.upsert_curated_races([race for race, _ in normalized_pending])
+    supabase.upsert_curated_rounds([race for race, _ in normalized_pending])
     results = [row for _, rows in normalized_pending for row in rows]
     for chunk in _chunks(results, _RESULT_BATCH):
         supabase.upsert_curated_race_results(chunk)
@@ -172,11 +172,12 @@ def _print_dry_run(pending: list[tuple[dict, list[dict]]]) -> None:
     print(f"\n{bar}\nDRY RUN — nothing was written to Supabase.\n{bar}")
     for race, rows in pending:
         print("-" * 64)
-        print("POST /rest/v1/curated_races?on_conflict=subsession_id")
+        print("POST /rest/v1/curated_rounds?on_conflict=subsession_id")
         print(json.dumps(race, indent=2))
         shown = min(3, len(rows))
         print(
-            "POST /rest/v1/curated_race_results?on_conflict=subsession_id,cust_id"
+            "POST /rest/v1/curated_race_results"
+            "?on_conflict=subsession_id,race_number,cust_id"
             f"  ({len(rows)} row(s), first {shown} shown)"
         )
         print(json.dumps(rows[:shown], indent=2))
@@ -222,7 +223,7 @@ def _format_run_log(
         f"Sync {'DRY RUN' if dry_run else 'run'}: {timestamp or now_utc()}"
         f"  (league {league_id})",
         stat("iRacing history:", history_count),
-        stat("Already in curated_races:", stored_count),
+        stat("Already in curated_rounds:", stored_count),
         stat(new_label, len(new_races)),
         stat(
             refresh_label,
@@ -354,9 +355,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  WARNING: could not read the curated tables — {exc}")
         print("  Continuing the dry run as if the database were empty.")
         stored, provisional = set(), set()
-    print(f"  Already in curated_races: {len(stored)}.")
+    print(f"  Already in curated_rounds: {len(stored)}.")
 
-    # Practice-only subsessions never land in curated_races, so without this
+    # Practice-only subsessions never land in curated_rounds, so without this
     # they would look "missing" and be re-downloaded on every single run.
     non_races = load_non_races()
     missing = [sid for sid in all_ids if sid not in stored and sid not in non_races]

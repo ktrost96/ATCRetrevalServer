@@ -5,8 +5,17 @@ backfill) push documents through here so they produce identical rows.
 
 One iRacing document becomes two things:
 
-    curated_races          one header row     (key: subsession_id)
-    curated_race_results   one row per driver (key: subsession_id + cust_id)
+    curated_rounds         one header row     (key: subsession_id)
+    curated_race_results   one row per driver per race
+                                              (key: subsession_id + race_number + cust_id)
+
+ROUNDS VS RACES — the distinction this module got wrong until 2026-07-26. One
+subsession is one ROUND. An ATC sprint round runs TWO races inside a single
+subsession, so `session_results[]` holds two entries named "Race" and both must
+be curated, numbered 1 and 2. The old code returned on the first match, which
+silently dropped race 2 of every sprint round; nothing errored, because the
+upstream unique constraint was `(subsession_id, cust_id)` and PostgREST's
+merge-duplicates would have quietly overwritten race 1 with race 2.
 
 Contract details that are easy to get wrong — the authority is
 `supabase/migrations/0004_curated_races.sql` in the ATCWeb repo:
@@ -17,6 +26,13 @@ Contract details that are easy to get wrong — the authority is
 * **`interval` passes through verbatim**, including `-1` (a lap or more down).
   It is ten-thousandths of a second behind the class leader, and the web app
   re-sorts on it, so it is never normalized here.
+* **`average_lap` is load-bearing, and IS normalized.** Because `interval` is
+  -1 for everyone a lap down, average_lap is the only time basis those drivers
+  have; the web app ranks them on `average_lap * laps_complete`. iRacing uses
+  -1 (and sometimes 0) for "no valid lap", which would make that product
+  negative, so non-positive lap times become null here.
+* **`format` is detected, not configured.** Two or more Race simsessions means
+  a sprint round, exactly one means endurance. The admin page can override it.
 * **`status`, `penalty_points` and `adjusted_position` are never emitted.** They
   are owned by the web app's admin page and all three have DB defaults, so
   leaving them out of the payload is what makes a re-run refresh the baseline
@@ -69,6 +85,17 @@ def _text(value: Any) -> str | None:
     return None
 
 
+def _lap_time(value: Any) -> int | None:
+    """A lap time in ten-thousandths, or None.
+
+    iRacing reports -1 (and occasionally 0) for "no valid lap". Those must not
+    survive: the web app ranks lapped drivers on `average_lap * laps_complete`,
+    and a negative factor there would sort a driver ahead of the leader.
+    """
+    number = _int(value)
+    return number if number is not None and number > 0 else None
+
+
 def _one_based(value: Any) -> int | None:
     """iRacing position -> curated position. 0-based upstream; -1 means unset."""
     number = _int(value)
@@ -93,20 +120,40 @@ def _strength_of_field(doc: dict) -> int | None:
     return sof if sof is not None and sof >= 0 else None
 
 
-def _race_simsession(doc: dict) -> dict | None:
-    """The 'Race' entry of session_results[] — Practice/Qualify are ignored."""
-    for simsession in doc.get("session_results") or []:
-        if not isinstance(simsession, dict):
-            continue
-        name = simsession.get("simsession_type_name")
-        if isinstance(name, str) and name.strip().lower() == _RACE_SIMSESSION:
-            return simsession
-    return None
+def _simsession_order(simsession: dict) -> int:
+    """Sort key putting simsessions in running order."""
+    number = _int(simsession.get("simsession_number"))
+    return number if number is not None else 0
+
+
+def _race_simsessions(doc: dict) -> list[dict]:
+    """EVERY 'Race' entry of session_results[], in running order.
+
+    Practice/Qualify are ignored. Returns a list because a sprint round holds
+    two races in one subsession — see the module docstring for what returning
+    only the first used to cost.
+
+    Sorted by `simsession_number` so race 1 really is the first race run.
+    Python's sort is stable, so entries without a number keep document order.
+    Worth confirming against a live sprint payload with `--dry-run`: iRacing's
+    numbering convention across multiple race simsessions is the one detail
+    here that hasn't been observed directly.
+    """
+    races = [
+        simsession
+        for simsession in doc.get("session_results") or []
+        if isinstance(simsession, dict)
+        and isinstance(name := simsession.get("simsession_type_name"), str)
+        and name.strip().lower() == _RACE_SIMSESSION
+    ]
+    races.sort(key=_simsession_order)
+    return races
 
 
 # -- the transform ----------------------------------------------------------
-def curate_race(doc: dict) -> dict:
-    """Build the `curated_races` header row. Raises SkipRace if unusable."""
+def curate_round(doc: dict) -> dict:
+    """Build the `curated_rounds` header row. Raises SkipRace if unusable."""
+    race_count = len(_race_simsessions(doc))
     row = {
         "subsession_id": _int(doc.get("subsession_id")),
         "start_time": _text(doc.get("start_time")),
@@ -114,59 +161,78 @@ def curate_race(doc: dict) -> dict:
         "series_name": _text(doc.get("series_name")),
         "season_label": _text(doc.get("league_season_name")),
         "_iracing_season_id": _int(doc.get("league_season_id")),
+        # Detected, never configured. Null only if there are no races at all,
+        # which curate() has already rejected by the time we get here — but a
+        # null must reach the DB as null rather than defaulting to 'endurance',
+        # because upstream a null format BLOCKS scoring instead of scoring wrong.
+        "format": ("sprint" if race_count > 1 else "endurance") if race_count else None,
         "strength_of_field": _strength_of_field(doc),
         "num_drivers": _int(doc.get("num_drivers")),
-        # season_id: omitted — the web app links races to its own seasons table.
+        # season_id / round_number: omitted — the web app owns season linkage.
         # status:    omitted — DB default 'provisional' on insert, untouched on
-        #            update, so a re-sync can't demote a finalized race.
+        #            update, so a re-sync can't demote a stewarded round.
     }
     missing = [column for column in _REQUIRED_RACE if row[column] is None]
     if missing:
-        raise SkipRace(f"missing required race field(s): {', '.join(missing)}")
+        raise SkipRace(f"missing required round field(s): {', '.join(missing)}")
     return row
 
 
 def curate_results(doc: dict) -> list[dict]:
-    """Build the `curated_race_results` rows. Raises SkipRace if unusable."""
-    simsession = _race_simsession(doc)
-    if simsession is None:
+    """Build the `curated_race_results` rows for every race in the round.
+
+    One row per driver per race: an endurance round yields race_number 1 only,
+    a sprint round yields 1 and 2. Raises SkipRace if unusable.
+    """
+    simsessions = _race_simsessions(doc)
+    if not simsessions:
         raise SkipRace("no 'Race' simsession (practice/qualify only)", permanent=True)
 
     subsession_id = _int(doc.get("subsession_id"))
     rows: list[dict] = []
-    seen: set[int] = set()
 
-    for entry in simsession.get("results") or []:
-        if not isinstance(entry, dict):
-            continue
-        cust_id = _int(entry.get("cust_id"))
-        # One row per driver per race is a unique constraint upstream, and a
-        # duplicate key inside a single batch makes Postgres reject the whole
-        # statement ("cannot affect row a second time"), so drop repeats here.
-        if cust_id is not None and cust_id in seen:
-            continue
+    for race_number, simsession in enumerate(simsessions, start=1):
+        # Per race, not per round: the same driver legitimately appears in both
+        # races of a sprint round, and only a repeat *within* one race is a
+        # duplicate key.
+        seen: set[int] = set()
 
-        row = {
-            "subsession_id": subsession_id,
-            "cust_id": cust_id,
-            "display_name": _text(entry.get("display_name")),
-            "car_name": _text(entry.get("car_name")),
-            "car_class_name": _text(entry.get("car_class_name")),
-            "finish_position": _one_based(entry.get("finish_position")),
-            "starting_position": _one_based(entry.get("starting_position")),
-            "laps_complete": _int(entry.get("laps_complete")),
-            "interval_ten_thousandths": _int(entry.get("interval")),
-            "incidents": _int(entry.get("incidents")),
-            # penalty_points / adjusted_position: omitted — web-app owned.
-        }
-        missing = [column for column in _REQUIRED_RESULT if row[column] is None]
-        if missing:
-            raise SkipRace(
-                f"driver entry missing required field(s): {', '.join(missing)}"
-            )
+        for entry in simsession.get("results") or []:
+            if not isinstance(entry, dict):
+                continue
+            cust_id = _int(entry.get("cust_id"))
+            # One row per driver per race is a unique constraint upstream, and a
+            # duplicate key inside a single batch makes Postgres reject the whole
+            # statement ("cannot affect row a second time"), so drop repeats here.
+            if cust_id is not None and cust_id in seen:
+                continue
 
-        seen.add(row["cust_id"])
-        rows.append(row)
+            row = {
+                "subsession_id": subsession_id,
+                "race_number": race_number,
+                "cust_id": cust_id,
+                "display_name": _text(entry.get("display_name")),
+                "car_name": _text(entry.get("car_name")),
+                "car_class_name": _text(entry.get("car_class_name")),
+                "finish_position": _one_based(entry.get("finish_position")),
+                "starting_position": _one_based(entry.get("starting_position")),
+                "laps_complete": _int(entry.get("laps_complete")),
+                "laps_led": _int(entry.get("laps_led")),
+                "interval_ten_thousandths": _int(entry.get("interval")),
+                "average_lap_ten_thousandths": _lap_time(entry.get("average_lap")),
+                "best_lap_ten_thousandths": _lap_time(entry.get("best_lap_time")),
+                "incidents": _int(entry.get("incidents")),
+                "reason_out": _text(entry.get("reason_out")),
+                # penalty_points / adjusted_position: omitted — web-app owned.
+            }
+            missing = [column for column in _REQUIRED_RESULT if row[column] is None]
+            if missing:
+                raise SkipRace(
+                    f"driver entry missing required field(s): {', '.join(missing)}"
+                )
+
+            seen.add(row["cust_id"])
+            rows.append(row)
 
     if not rows:
         raise SkipRace("'Race' simsession has no driver results", permanent=True)
@@ -174,15 +240,15 @@ def curate_results(doc: dict) -> list[dict]:
 
 
 def curate(doc: Any) -> tuple[dict, list[dict]]:
-    """Curate a full results document into (race_row, driver_rows).
+    """Curate a full results document into (round_row, driver_rows).
 
     Raises SkipRace if the subsession isn't a race or is missing a NOT NULL
-    field. Callers write the race row *before* its driver rows — the results
-    table has an FK to curated_races.
+    field. Callers write the round row *before* its driver rows — the results
+    table has an FK to curated_rounds.
     """
     if not isinstance(doc, dict):
         raise SkipRace("results document is not a JSON object")
     # Reject non-races first: it's the more accurate reason to report when a
     # practice-only subsession also happens to have a usable header.
     results = curate_results(doc)
-    return curate_race(doc), results
+    return curate_round(doc), results

@@ -21,7 +21,7 @@ from typing import Any, Iterator
 
 import requests
 
-CURATED_RACES = "curated_races"
+CURATED_ROUNDS = "curated_rounds"
 CURATED_RACE_RESULTS = "curated_race_results"
 SEASONS = "seasons"
 
@@ -144,10 +144,10 @@ class SupabaseClient:
             offset += page_size
 
     def get_curated_subsession_ids(self) -> set[int]:
-        """Subsession IDs already present in curated_races."""
+        """Subsession IDs already present in curated_rounds."""
         return {
             value
-            for row in self.select(CURATED_RACES, "subsession_id")
+            for row in self.select(CURATED_ROUNDS, "subsession_id")
             if isinstance(value := row.get("subsession_id"), int)
         }
 
@@ -159,7 +159,7 @@ class SupabaseClient:
         correct the result. Finalized races are never re-fetched.
         """
         rows = self.select(
-            CURATED_RACES,
+            CURATED_ROUNDS,
             "subsession_id",
             filters={"status": "eq.provisional", "start_time": f"gte.{since}"},
         )
@@ -194,10 +194,12 @@ class SupabaseClient:
             )
         return len(rows)
 
-    def upsert_curated_races(self, rows: list[dict[str, Any]]) -> int:
-        """Upsert race header rows. Must run BEFORE their driver rows (FK)."""
-        return self._upsert(CURATED_RACES, rows, "subsession_id")
+    def upsert_curated_rounds(self, rows: list[dict[str, Any]]) -> int:
+        """Upsert round header rows. Must run BEFORE their driver rows (FK)."""
+        return self._upsert(CURATED_ROUNDS, rows, "subsession_id")
 
     def upsert_curated_race_results(self, rows: list[dict[str, Any]]) -> int:
-        """Upsert per-driver rows. Their parent race must already exist."""
-        return self._upsert(CURATED_RACE_RESULTS, rows, "subsession_id,cust_id")
+        """Upsert per-driver-per-race rows. Their parent round must already exist."""
+        return self._upsert(
+            CURATED_RACE_RESULTS, rows, "subsession_id,race_number,cust_id"
+        )
