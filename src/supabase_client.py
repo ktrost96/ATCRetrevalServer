@@ -16,14 +16,13 @@ that driver's steward penalty history.
 """
 from __future__ import annotations
 
-import re
 from typing import Any, Iterator
 
 import requests
 
 CURATED_ROUNDS = "curated_rounds"
 CURATED_RACE_RESULTS = "curated_race_results"
-SEASONS = "seasons"
+CURATED_QUALIFYING = "curated_qualifying"
 
 
 class SupabaseError(RuntimeError):
@@ -40,75 +39,6 @@ class SupabaseClient:
                 "Authorization": f"Bearer {api_key}",
             }
         )
-
-    def upsert_season_if_needed(self, iracing_season_id: int | None, season_label: str | None) -> str | None:
-        """Ensure a season row exists for the given iRacing season id.
-
-        Returns the season UUID if a row was created or matched, otherwise None.
-        """
-        if iracing_season_id is None:
-            return None
-
-        existing = self._session.get(
-            f"{self._base}/{SEASONS}",
-            params={
-                "select": "id",
-                "iracing_season_id": f"eq.{iracing_season_id}",
-                "limit": "1",
-            },
-            timeout=60,
-        )
-        if existing.status_code != 200:
-            raise SupabaseError(
-                f"GET seasons(iracing_season_id={iracing_season_id}) -> HTTP {existing.status_code}: {existing.text[:300]}"
-            )
-
-        rows = existing.json()
-        if rows:
-            return rows[0]["id"]
-
-        label = (season_label or f"Season {iracing_season_id}").strip()
-        number_hint = None
-        if label:
-            match = re.search(r"(\d+)", label)
-            if match:
-                number_hint = int(match.group(1))
-
-        payload: dict[str, Any] = {
-            "iracing_season_id": iracing_season_id,
-            "name": label,
-            "number": number_hint if number_hint is not None else iracing_season_id,
-        }
-
-        if payload.get("number") is not None:
-            conflict = self._session.get(
-                f"{self._base}/{SEASONS}",
-                params={
-                    "select": "id",
-                    "number": f"eq.{payload['number']}",
-                    "limit": "1",
-                },
-                timeout=60,
-            )
-            if conflict.status_code == 200 and conflict.json():
-                payload["number"] = 1000000 + iracing_season_id
-
-        resp = self._session.post(
-            f"{self._base}/{SEASONS}",
-            headers={
-                "Content-Type": "application/json",
-                "Prefer": "return=representation",
-            },
-            json=[payload],
-            timeout=90,
-        )
-        if resp.status_code not in (200, 201, 204):
-            raise SupabaseError(
-                f"Insert season(iracing_season_id={iracing_season_id}) -> HTTP {resp.status_code}: {resp.text[:300]}"
-            )
-
-        body = resp.json()
-        return body[0]["id"] if isinstance(body, list) and body else None
 
     # -- reads --------------------------------------------------------------
     def select(
@@ -203,3 +133,12 @@ class SupabaseClient:
         return self._upsert(
             CURATED_RACE_RESULTS, rows, "subsession_id,race_number,cust_id"
         )
+
+    def upsert_curated_qualifying(self, rows: list[dict[str, Any]]) -> int:
+        """Upsert per-driver qualifying rows. Round-level, so no race_number.
+
+        Feeds the Class Pole bonus (rulebook 18.3 §2.26.2), which cannot be
+        derived from starting_position: a sprint round reverse-grids its feature,
+        and grid penalties decouple grid from qualifying even in endurance rounds.
+        """
+        return self._upsert(CURATED_QUALIFYING, rows, "subsession_id,cust_id")

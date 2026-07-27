@@ -134,7 +134,7 @@ def _chunks(rows: list, size: int):
 
 
 def write_curated(
-    supabase: SupabaseClient, pending: list[tuple[dict, list[dict]]]
+    supabase: SupabaseClient, pending: list[tuple[dict, list[dict], list[dict]]]
 ) -> int:
     """Upsert a batch of curated races, then their driver rows. Returns row count.
 
@@ -144,24 +144,17 @@ def write_curated(
     if not pending:
         return 0
 
-    normalized_pending: list[tuple[dict, list[dict]]] = []
-    for race, rows in pending:
-        season_id = supabase.upsert_season_if_needed(
-            race.pop("_iracing_season_id", None),
-            race.get("season_label"),
-        )
-        if season_id is not None:
-            race["season_id"] = season_id
-        normalized_pending.append((race, rows))
-
-    supabase.upsert_curated_rounds([race for race, _ in normalized_pending])
-    results = [row for _, rows in normalized_pending for row in rows]
+    supabase.upsert_curated_rounds([race for race, _, _ in pending])
+    results = [row for _, rows, _ in pending for row in rows]
     for chunk in _chunks(results, _RESULT_BATCH):
         supabase.upsert_curated_race_results(chunk)
+    quals = [row for _, _, rows in pending for row in rows]
+    for chunk in _chunks(quals, _RESULT_BATCH):
+        supabase.upsert_curated_qualifying(chunk)
     return len(results)
 
 
-def _print_dry_run(pending: list[tuple[dict, list[dict]]]) -> None:
+def _print_dry_run(pending: list[tuple[dict, list[dict], list[dict]]]) -> None:
     """Show the exact JSON a real run would POST, so it can be eyeballed.
 
     Worth checking here: finish_position is 1-based, starting_position is null
@@ -170,7 +163,7 @@ def _print_dry_run(pending: list[tuple[dict, list[dict]]]) -> None:
     """
     bar = "=" * 64
     print(f"\n{bar}\nDRY RUN — nothing was written to Supabase.\n{bar}")
-    for race, rows in pending:
+    for race, rows, quals in pending:
         print("-" * 64)
         print("POST /rest/v1/curated_rounds?on_conflict=subsession_id")
         print(json.dumps(race, indent=2))
@@ -181,6 +174,15 @@ def _print_dry_run(pending: list[tuple[dict, list[dict]]]) -> None:
             f"  ({len(rows)} row(s), first {shown} shown)"
         )
         print(json.dumps(rows[:shown], indent=2))
+        if quals:
+            qshown = min(3, len(quals))
+            print(
+                "POST /rest/v1/curated_qualifying?on_conflict=subsession_id,cust_id"
+                f"  ({len(quals)} row(s), first {qshown} shown)"
+            )
+            print(json.dumps(quals[:qshown], indent=2))
+        else:
+            print("curated_qualifying: no qualifying simsession (no Class Pole)")
     print(f"{bar}\nDRY RUN — nothing was written to Supabase.\n{bar}")
 
 
@@ -386,14 +388,16 @@ def main(argv: list[str] | None = None) -> int:
     skipped: list[tuple[int, str]] = []
     newly_cached: set[int] = set()
     driver_rows = 0
-    pending: list[tuple[dict, list[dict]]] = []
+    pending: list[tuple[dict, list[dict], list[dict]]] = []
     targets = missing + refresh
     if dry_run:
         targets = targets[:dry_run_limit]
 
     for subsession_id in targets:
         try:
-            race_row, result_rows = curate(iracing.get_subsession_result(subsession_id))
+            race_row, result_rows, qual_rows = curate(
+            iracing.get_subsession_result(subsession_id)
+        )
         except SkipRace as exc:
             # Not a race, or missing a NOT NULL column. Skipping the whole
             # subsession keeps a partial race out of the DB.
@@ -405,7 +409,7 @@ def main(argv: list[str] | None = None) -> int:
                 newly_cached.add(subsession_id)
             continue
 
-        pending.append((race_row, result_rows))
+        pending.append((race_row, result_rows, qual_rows))
         (refreshed_races if subsession_id in stored else new_races).append(race_row)
 
         if not dry_run and len(pending) >= _RACE_BATCH:
@@ -414,7 +418,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  wrote {len(new_races) + len(refreshed_races)}/{len(targets)}…")
 
     if dry_run:
-        driver_rows = sum(len(rows) for _, rows in pending)
+        driver_rows = sum(len(rows) for _, rows, _ in pending)
         _print_dry_run(pending)
     else:
         driver_rows += write_curated(supabase, pending)

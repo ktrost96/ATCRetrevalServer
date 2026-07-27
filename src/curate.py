@@ -3,11 +3,12 @@
 A pure transform — no I/O. Both writers (the nightly sync and the one-shot
 backfill) push documents through here so they produce identical rows.
 
-One iRacing document becomes two things:
+One iRacing document becomes three things:
 
     curated_rounds         one header row     (key: subsession_id)
     curated_race_results   one row per driver per race
                                               (key: subsession_id + race_number + cust_id)
+    curated_qualifying     one row per driver (key: subsession_id + cust_id)
 
 ROUNDS VS RACES — the distinction this module got wrong until 2026-07-26. One
 subsession is one ROUND. An ATC sprint round runs TWO races inside a single
@@ -53,9 +54,14 @@ from typing import Any
 # The only simsession that matters. A subsession without one isn't a race.
 _RACE_SIMSESSION = "race"
 
+# Matched as a substring: iRacing uses "Lone Qualifying" for the solo format ATC
+# runs and "Open Qualifying" for the shared-track one.
+_QUALIFYING_SIMSESSION = "qualif"
+
 # Columns the curated schema declares NOT NULL.
 _REQUIRED_RACE = ("subsession_id", "start_time", "track_name")
 _REQUIRED_RESULT = ("subsession_id", "cust_id", "display_name", "finish_position")
+_REQUIRED_QUALIFYING = ("subsession_id", "cust_id", "display_name", "qual_position")
 
 
 class SkipRace(Exception):
@@ -126,6 +132,25 @@ def _simsession_order(simsession: dict) -> int:
     return number if number is not None else 0
 
 
+def _qualifying_simsession(doc: dict) -> dict | None:
+    """The qualifying entry of session_results[], or None.
+
+    iRacing names this "Lone Qualifying" for the solo format ATC uses (§4.13) and
+    "Open Qualifying" for the shared-track one, so the match is on the substring
+    rather than an exact name.
+
+    Optional, unlike the race: a hosted session may have no qualifying at all,
+    which simply means no Class Pole is awarded for that round.
+    """
+    for simsession in doc.get("session_results") or []:
+        if not isinstance(simsession, dict):
+            continue
+        name = simsession.get("simsession_type_name")
+        if isinstance(name, str) and _QUALIFYING_SIMSESSION in name.strip().lower():
+            return simsession
+    return None
+
+
 def _race_simsessions(doc: dict) -> list[dict]:
     """EVERY 'Race' entry of session_results[], in running order.
 
@@ -135,9 +160,10 @@ def _race_simsessions(doc: dict) -> list[dict]:
 
     Sorted by `simsession_number` so race 1 really is the first race run.
     Python's sort is stable, so entries without a number keep document order.
-    Worth confirming against a live sprint payload with `--dry-run`: iRacing's
-    numbering convention across multiple race simsessions is the one detail
-    here that hasn't been observed directly.
+    Confirmed against subsession 85673183: HEAT 1 is -3 and FEATURE is 0, and
+    ascending order matches their weather_result.simulated_start_time (14:00 then
+    18:00). Note that older seasons ran THREE race simsessions in one subsession,
+    so nothing here assumes a maximum of two.
     """
     races = [
         simsession
@@ -160,7 +186,6 @@ def curate_round(doc: dict) -> dict:
         "track_name": _track_name(doc),
         "series_name": _text(doc.get("series_name")),
         "season_label": _text(doc.get("league_season_name")),
-        "_iracing_season_id": _int(doc.get("league_season_id")),
         # Detected, never configured. Null only if there are no races at all,
         # which curate() has already rejected by the time we get here — but a
         # null must reach the DB as null rather than defaulting to 'endurance',
@@ -168,7 +193,10 @@ def curate_round(doc: dict) -> dict:
         "format": ("sprint" if race_count > 1 else "endurance") if race_count else None,
         "strength_of_field": _strength_of_field(doc),
         "num_drivers": _int(doc.get("num_drivers")),
-        # season_id / round_number: omitted — the web app owns season linkage.
+        # season_id / round_number: omitted — the web app owns season linkage,
+        #            via relink_rounds_to_seasons(). This server never creates
+        #            or matches season rows; doing so would duplicate the
+        #            hand-created ATC15-18 rows, which carry no iRacing id.
         # status:    omitted — DB default 'provisional' on insert, untouched on
         #            update, so a re-sync can't demote a stewarded round.
     }
@@ -240,16 +268,66 @@ def curate_results(doc: dict) -> list[dict]:
     return rows
 
 
-def curate(doc: Any) -> tuple[dict, list[dict]]:
-    """Curate a full results document into (round_row, driver_rows).
+def curate_qualifying(doc: dict) -> list[dict]:
+    """Build the `curated_qualifying` rows — one per driver, per ROUND.
+
+    Round-level, not per race: §4.13 runs one qualifying session per round, which
+    is why Class Pole is the one rulebook award not doubled for endurance.
+
+    Returns [] when the subsession had no qualifying session. That is not an
+    error — it just means no Class Pole is awarded for the round.
+    """
+    simsession = _qualifying_simsession(doc)
+    if simsession is None:
+        return []
+
+    subsession_id = _int(doc.get("subsession_id"))
+    rows: list[dict] = []
+    seen: set[int] = set()
+
+    for entry in simsession.get("results") or []:
+        if not isinstance(entry, dict):
+            continue
+        cust_id = _int(entry.get("cust_id"))
+        if cust_id is not None and cust_id in seen:
+            continue
+
+        row = {
+            "subsession_id": subsession_id,
+            "cust_id": cust_id,
+            "display_name": _text(entry.get("display_name")),
+            "car_class_name": _text(entry.get("car_class_name")),
+            # 0-based upstream, same as a race result.
+            "qual_position": _one_based(entry.get("finish_position")),
+            # A driver who set no valid lap is still classified in the session
+            # (iRacing orders them last with best_qual_lap_time -1); they keep
+            # their row and a null time.
+            "best_lap_ten_thousandths": _lap_time(
+                entry.get("best_qual_lap_time") or entry.get("best_lap_time")
+            ),
+        }
+        missing = [column for column in _REQUIRED_QUALIFYING if row[column] is None]
+        if missing:
+            raise SkipRace(
+                f"qualifying entry missing required field(s): {', '.join(missing)}"
+            )
+
+        seen.add(row["cust_id"])
+        rows.append(row)
+
+    return rows
+
+
+def curate(doc: Any) -> tuple[dict, list[dict], list[dict]]:
+    """Curate a full results document into (round_row, driver_rows, qual_rows).
 
     Raises SkipRace if the subsession isn't a race or is missing a NOT NULL
-    field. Callers write the round row *before* its driver rows — the results
-    table has an FK to curated_rounds.
+    field. Callers write the round row *before* its driver and qualifying rows —
+    both tables have an FK to curated_rounds.
     """
     if not isinstance(doc, dict):
         raise SkipRace("results document is not a JSON object")
     # Reject non-races first: it's the more accurate reason to report when a
     # practice-only subsession also happens to have a usable header.
     results = curate_results(doc)
-    return curate_round(doc), results
+    return curate_round(doc), results, curate_qualifying(doc)
