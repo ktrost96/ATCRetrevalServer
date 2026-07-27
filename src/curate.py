@@ -217,7 +217,8 @@ def curate_results(doc: dict) -> list[dict]:
                 "finish_position": _one_based(entry.get("finish_position")),
                 "starting_position": _one_based(entry.get("starting_position")),
                 "laps_complete": _int(entry.get("laps_complete")),
-                "laps_led": _int(entry.get("laps_led")),
+                # iRacing spells this "laps_lead", not "laps_led".
+                "laps_led": _int(entry.get("laps_lead")),
                 "interval_ten_thousandths": _int(entry.get("interval")),
                 "average_lap_ten_thousandths": _lap_time(entry.get("average_lap")),
                 "best_lap_ten_thousandths": _lap_time(entry.get("best_lap_time")),
