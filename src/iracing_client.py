@@ -156,6 +156,19 @@ class IRacingClient:
             include_licenses=include_licenses,
         )
 
+    def get_lap_chart_data(self, subsession_id: int, simsession_number: int) -> list[dict]:
+        """Return every driver's laps for one session of a subsession.
+
+        Wraps /data/results/lap_chart_data. One flat row per driver per lap;
+        empty when iRacing has no lap data for the session.
+        """
+        rows = self.get(
+            "results/lap_chart_data",
+            subsession_id=subsession_id,
+            simsession_number=simsession_number,
+        )
+        return rows if isinstance(rows, list) else []
+
     def _raw_get(self, endpoint: str, params: dict[str, Any], _retry: bool = True) -> Any:
         self._ensure_token()
         url = f"{BASE_URL}/data/{endpoint.lstrip('/')}"

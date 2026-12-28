@@ -23,6 +23,8 @@ import requests
 CURATED_ROUNDS = "curated_rounds"
 CURATED_RACE_RESULTS = "curated_race_results"
 CURATED_QUALIFYING = "curated_qualifying"
+LAP_CHARTS_VIEW = "session_lap_charts_shown"
+ADD_LAP_CHART_RPC = "add_session_lap_chart"
 
 
 class SupabaseError(RuntimeError):
@@ -78,6 +80,24 @@ class SupabaseClient:
         return {
             value
             for row in self.select(CURATED_ROUNDS, "subsession_id")
+            if isinstance(value := row.get("subsession_id"), int)
+        }
+
+    def get_subsession_ids_with_results(self) -> set[int]:
+        """Subsession IDs that have at least one curated_race_results row.
+
+        A round whose header landed but whose driver rows didn't (a write that
+        failed partway) is in curated_rounds yet absent here — the sync uses
+        that gap to find and repair half-written rounds. Ordered on the full
+        natural key so offset paging is stable.
+        """
+        return {
+            value
+            for row in self.select(
+                CURATED_RACE_RESULTS,
+                "subsession_id",
+                order="subsession_id.asc,race_number.asc,cust_id.asc",
+            )
             if isinstance(value := row.get("subsession_id"), int)
         }
 
@@ -142,3 +162,62 @@ class SupabaseClient:
         and grid penalties decouple grid from qualifying even in endurance rounds.
         """
         return self._upsert(CURATED_QUALIFYING, rows, "subsession_id,cust_id")
+
+    # -- lap charts ---------------------------------------------------------
+    def get_lap_chart_keys(self) -> set[tuple[int, str, int]]:
+        """(subsession_id, session, race_number) of every chart on the site."""
+        return {
+            (row["subsession_id"], row["session"], row["race_number"])
+            for row in self.select(
+                LAP_CHARTS_VIEW,
+                "subsession_id,session,race_number",
+                order="subsession_id.asc,session.asc,race_number.asc",
+            )
+        }
+
+    def get_lap_chart_drivers(
+        self, subsession_id: int, session: str, race_number: int
+    ) -> list[dict[str, Any]]:
+        """One stored chart's driver records (hidden drivers have a stand-in cust_id)."""
+        rows = self.select(
+            LAP_CHARTS_VIEW,
+            "drivers",
+            filters={
+                "subsession_id": f"eq.{subsession_id}",
+                "session": f"eq.{session}",
+                "race_number": f"eq.{race_number}",
+            },
+            order="subsession_id.asc",
+        )
+        return next((row["drivers"] for row in rows), [])
+
+    def add_lap_chart(
+        self,
+        subsession_id: int,
+        session: str,
+        race_number: int,
+        drivers: list[dict[str, Any]],
+        summaries: list[dict[str, Any]],
+    ) -> bool:
+        """Store a chart unless the session already has one. True if it was stored.
+
+        The database function runs the site's own upload checks and never
+        replaces an existing chart, so a manual upload always wins.
+        """
+        resp = self._session.post(
+            f"{self._base}/rpc/{ADD_LAP_CHART_RPC}",
+            json={
+                "p_subsession_id": subsession_id,
+                "p_session": session,
+                "p_race_number": race_number,
+                "p_drivers": drivers,
+                "p_summaries": summaries,
+            },
+            timeout=90,
+        )
+        if resp.status_code != 200:
+            raise SupabaseError(
+                f"Lap chart {subsession_id} {session} {race_number} -> "
+                f"HTTP {resp.status_code}: {resp.text[:300]}"
+            )
+        return resp.json() is True

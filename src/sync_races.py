@@ -6,6 +6,9 @@ Flow:
   3. Pick this run's targets:
        * missing      — in the iRacing history, absent from curated_rounds, and
                         not already known to be a non-race (see state/)
+       * incomplete   — in curated_rounds but with NO curated_race_results
+                        rows: a write that failed after the header landed.
+                        Treated exactly like missing, so it self-heals.
        * provisional  — already stored, still `status = 'provisional'`, and
                         started within the refresh window (default 30 days)
      A race a steward has marked `final` is never re-fetched, and neither is an
@@ -31,6 +34,8 @@ races, and re-runs never duplicate (upserts merge on the natural keys).
     python src/sync_races.py                # the real thing
     python src/sync_races.py --dry-run      # curate 3 races, print the exact
     python src/sync_races.py --dry-run=10   # payloads, write NOTHING
+    python src/sync_races.py --resync 12345 67890
+                                            # re-pull just these subsessions
 
 A dry run is the safe way to check the pipeline against live iRacing data: it
 authenticates, fetches, and curates for real, but makes no POST and touches no
@@ -199,6 +204,8 @@ def _format_run_log(
     cached_non_races: int = 0,
     dry_run: bool = False,
     timestamp: str | None = None,
+    repaired: int = 0,
+    refresh_note: str | None = None,
 ) -> str:
     """Render one run's summary block for the persistent log (and console)."""
     bar = "=" * 64
@@ -227,9 +234,11 @@ def _format_run_log(
         stat("iRacing history:", history_count),
         stat("Already in curated_rounds:", stored_count),
         stat(new_label, len(new_races)),
+        stat("Incomplete rounds repaired:", repaired),
         stat(
             refresh_label,
-            f"{len(refreshed_races)} (started within {window_days} days)",
+            f"{len(refreshed_races)} "
+            f"({refresh_note or f'started within {window_days} days'})",
         ),
         stat(rows_label, driver_rows),
         stat("Skipped (not curatable):", len(skipped)),
@@ -292,8 +301,8 @@ def build_supabase(config: dict) -> SupabaseClient:
     return SupabaseClient(url, key)
 
 
-def _parse_args(argv: list[str] | None) -> tuple[int, bool]:
-    """Return the dry-run race limit and whether a full backfill was requested."""
+def _parse_args(argv: list[str] | None) -> argparse.Namespace:
+    """Parse CLI flags: dry_run (race limit, 0 = off), backfill, resync (IDs or None)."""
     parser = argparse.ArgumentParser(description="Sync iRacing league races to Supabase.")
     parser.add_argument(
         "--dry-run",
@@ -307,17 +316,29 @@ def _parse_args(argv: list[str] | None) -> tuple[int, bool]:
             "the payloads a real run would send. Writes nothing."
         ),
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--backfill",
         action="store_true",
         help="Treat every historical race as a target so the full league history is imported once.",
     )
-    args = parser.parse_args(argv)
-    return args.dry_run, args.backfill
+    mode.add_argument(
+        "--resync",
+        type=int,
+        nargs="+",
+        metavar="SUBSESSION_ID",
+        help=(
+            "Re-pull ONLY these subsessions, whatever their stored state: ignores "
+            "the provisional window and the non-race cache (and removes an ID from "
+            "that cache if it now curates as a race). IDs must be in the league history."
+        ),
+    )
+    return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
-    dry_run_limit, backfill = _parse_args(argv)
+    args = _parse_args(argv)
+    dry_run_limit, backfill, resync = args.dry_run, args.backfill, args.resync
     dry_run = dry_run_limit > 0
 
     config = load_config()
@@ -331,6 +352,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"DRY RUN: curating at most {dry_run_limit} race(s); nothing will be written.")
     if backfill:
         print("BACKFILL: targeting the full league history for this run.")
+    if resync:
+        print(f"RESYNC: re-pulling only {', '.join(map(str, resync))}.")
 
     iracing = build_client(config)
     supabase = build_supabase(config)
@@ -345,6 +368,7 @@ def main(argv: list[str] | None = None) -> int:
     print("Fetching stored subsession IDs from Supabase…")
     try:
         stored = supabase.get_curated_subsession_ids()
+        with_results = supabase.get_subsession_ids_with_results()
         # Recent provisional races get their baseline re-pulled; anything a
         # steward finalized (or older than the window) is left alone.
         provisional = supabase.get_provisional_subsession_ids(_cutoff_iso(window_days))
@@ -356,21 +380,31 @@ def main(argv: list[str] | None = None) -> int:
             raise
         print(f"  WARNING: could not read the curated tables — {exc}")
         print("  Continuing the dry run as if the database were empty.")
-        stored, provisional = set(), set()
+        stored, with_results, provisional = set(), set(), set()
     print(f"  Already in curated_rounds: {len(stored)}.")
 
     # Practice-only subsessions never land in curated_rounds, so without this
     # they would look "missing" and be re-downloaded on every single run.
     non_races = load_non_races()
-    missing = [sid for sid in all_ids if sid not in stored and sid not in non_races]
-    refresh = [sid for sid in all_ids if sid in stored and sid in provisional]
+    # A round header with no driver rows is a write that died partway (e.g. the
+    # results upsert failed after curated_rounds landed). Without this it would
+    # count as "stored" and never be retried.
+    complete = stored & with_results
+    incomplete = [sid for sid in all_ids if sid in stored and sid not in with_results]
+    missing = [sid for sid in all_ids if sid not in complete and sid not in non_races]
+    refresh = [sid for sid in all_ids if sid in complete and sid in provisional]
     if backfill:
-        refresh = [sid for sid in all_ids if sid in stored and sid not in non_races]
+        refresh = [sid for sid in all_ids if sid in complete]
     # Rows in Supabase the iRacing history no longer reports. We NEVER delete
     # these -- just record them so the discrepancy is visible in the log.
     extras = sorted(stored - set(all_ids))
 
     print(f"  Missing (to upload): {len(missing)}.")
+    if incomplete:
+        print(
+            f"  ...of which {len(incomplete)} are incomplete rounds (header but no "
+            f"driver rows) being repaired: {', '.join(map(str, incomplete))}."
+        )
     if backfill:
         print(f"  Backfill targets (all stored races): {len(refresh)}.")
     else:
@@ -387,9 +421,20 @@ def main(argv: list[str] | None = None) -> int:
     refreshed_races: list[dict] = []
     skipped: list[tuple[int, str]] = []
     newly_cached: set[int] = set()
+    uncached: set[int] = set()
     driver_rows = 0
     pending: list[tuple[dict, list[dict], list[dict]]] = []
     targets = missing + refresh
+    if resync:
+        # Never let a typo pull a race from outside this league into its tables.
+        history = set(all_ids)
+        foreign = [sid for sid in resync if sid not in history]
+        for sid in foreign:
+            print(f"  WARNING: {sid} is not in league {league_id}'s history; ignoring it.")
+        targets = list(dict.fromkeys(sid for sid in resync if sid in history))
+        if not targets:
+            print("Nothing to resync.")
+            return 1
     if dry_run:
         targets = targets[:dry_run_limit]
 
@@ -410,7 +455,10 @@ def main(argv: list[str] | None = None) -> int:
             continue
 
         pending.append((race_row, result_rows, qual_rows))
-        (refreshed_races if subsession_id in stored else new_races).append(race_row)
+        (refreshed_races if subsession_id in complete else new_races).append(race_row)
+        # Only reachable via --resync: a cached "non-race" that now curates.
+        if subsession_id in non_races:
+            uncached.add(subsession_id)
 
         if not dry_run and len(pending) >= _RACE_BATCH:
             driver_rows += write_curated(supabase, pending)
@@ -422,10 +470,19 @@ def main(argv: list[str] | None = None) -> int:
         _print_dry_run(pending)
     else:
         driver_rows += write_curated(supabase, pending)
+        if newly_cached or uncached:
+            save_non_races((non_races | newly_cached) - uncached)
         if newly_cached:
-            save_non_races(non_races | newly_cached)
             print(f"  Cached {len(newly_cached)} new non-race subsession(s).")
+        if uncached:
+            print(f"  Removed {len(uncached)} subsession(s) from the non-race cache.")
 
+    if resync:
+        refresh_note = "via --resync"
+    elif backfill:
+        refresh_note = "backfill: all stored races"
+    else:
+        refresh_note = f"started within {window_days} days"
     report = _format_run_log(
         league_id,
         len(all_ids),
@@ -440,6 +497,8 @@ def main(argv: list[str] | None = None) -> int:
         # newly discovered this run is already counted under "Skipped".
         cached_non_races=len(non_races),
         dry_run=dry_run,
+        repaired=sum(1 for row in new_races if row.get("subsession_id") in stored),
+        refresh_note=refresh_note,
     )
     if dry_run:
         # Don't pollute the operational history with runs that wrote nothing.

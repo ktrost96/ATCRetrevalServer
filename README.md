@@ -241,7 +241,7 @@ both git and the assistant. Copy `config/config.example.json` to
 | `src/fetch_race_ids.py` | ✅ built | `fetch_league_subsession_ids(client, league_id)` — walks the full league history and returns every `subsession_id` as an in-memory `list[int]`. |
 | `src/curate.py` | ✅ built | Pure transform (no I/O): one iRacing document → one `curated_races` row + N `curated_race_results` rows. Owns the 0-based→1-based position shift and the "never emit web-app columns" rule. Raises `SkipRace` for non-races and incomplete data. |
 | `src/supabase_client.py` | ✅ built | Supabase/PostgREST client: paged reads, `upsert_curated_races()` / `upsert_curated_race_results()` (service-role key). No `DELETE`, by design. |
-| `src/sync_races.py` | ✅ built | The nightly job: fetch → pick targets → curate → upsert race then drivers. `--dry-run` curates without writing. |
+| `src/sync_races.py` | ✅ built | The nightly job: fetch → pick targets → curate → upsert race then drivers. `--dry-run` curates without writing; `--resync ID ...` re-pulls specific subsessions. Rounds with no driver rows (a write that failed partway) are retried automatically. |
 | `config/config.json` | you provide | Secrets + league ID + Supabase (git-ignored, Claude-denied). |
 | `config/config.example.json` | ✅ built | Template for `config/config.json`. |
 | `requirements.txt` | ✅ built | Python dependencies (`requests`). |
@@ -307,6 +307,31 @@ archive.
      **no `cust_id`**;
    - `GET /rest/v1/curated_race_results` with the anon key returns nothing.
 5. Set a `penalty_points` by hand, then re-run the sync and confirm it survives.
+
+## Lap charts
+
+`src/sync_lap_charts.py` uploads the lap charts people otherwise export from
+iRacing by hand. For every iRacing round on the site it finds the sessions
+(practice, qualifying, each race) without a chart, pulls their laps from
+`results/lap_chart_data` and adds them.
+
+```powershell
+python src/sync_lap_charts.py --dry-run               # newest 2 rounds, writes nothing
+python src/sync_lap_charts.py --round 90666256        # upload for named rounds only
+python src/sync_lap_charts.py --limit 2               # newest 2 unfinished rounds
+python src/sync_lap_charts.py                         # everything still missing
+```
+
+- **Needs** ATCWeb's `20261228120000_server_lap_charts.sql`, which adds the
+  `add_session_lap_chart` function. A dry run works without it.
+- **Never replaces a chart**, so manual uploads always win. A dry run compares
+  them with iRacing's data instead.
+- **Manually imported rounds** (negative IDs) are left out: iRacing doesn't know them.
+- Finished rounds are remembered in `state/lap_charts_done.json`. Use `--round` to
+  check one again, or delete the file to re-check them all.
+- `src/lap_charts.py` must match ATCWeb's `src/lib/lapCharts/parse.ts`.
+
+It isn't part of `run_sync.bat` yet.
 
 ## Scheduling (nightly)
 
