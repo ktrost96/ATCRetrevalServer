@@ -1,6 +1,12 @@
 """Nightly sync: curate iRacing league races into the site database.
 
-Flow:
+Two stages, one iRacing login:
+  STAGE 1  race results (sync_results, below)
+  STAGE 2  lap charts for recent rounds that have none (sync_lap_charts.py)
+Stage 2 starts only once stage 1 has finished, and a failure in it never undoes
+or blocks the results.
+
+Stage 1 flow:
   1. Fetch the full league subsession-ID history from iRacing.
   2. Ask Supabase which subsessions curated_rounds already holds.
   3. Pick this run's targets:
@@ -49,6 +55,8 @@ import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import requests
+
 from curate import SkipRace, curate
 from iracing_client import IRacingError, load_config
 from fetch_race_ids import build_client, fetch_league_subsession_ids
@@ -64,6 +72,11 @@ _DEFAULT_REFRESH_WINDOW_DAYS = 30
 # How many races a bare `--dry-run` curates before stopping. Enough to eyeball
 # the payloads without pulling the whole history from iRacing.
 _DEFAULT_DRY_RUN_RACES = 3
+
+# Stage 2 looks at rounds started this recently. It keeps the nightly job to new
+# races: filling in the older ones is a separate, deliberate run of
+# sync_lap_charts.py.
+_LAP_CHART_WINDOW_DAYS = 30
 
 # Curated rows are small (no payload blob), so batches can be generous. Races
 # flush first, then the driver rows that reference them.
@@ -338,14 +351,51 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
-    dry_run_limit, backfill, resync = args.dry_run, args.backfill, args.resync
-    dry_run = dry_run_limit > 0
-
     config = load_config()
-    league_id = config.get("leagueId")
-    if not league_id:
+    if not config.get("leagueId"):
         print("No leagueId set in config.json.")
         return 1
+    iracing = build_client(config)
+    supabase = build_supabase(config)
+
+    print("STAGE 1 of 2: race results")
+    code = sync_results(args, config, iracing, supabase)
+    if code:
+        return code
+
+    print("\nSTAGE 2 of 2: lap charts")
+    return lap_chart_stage(args, iracing, supabase)
+
+
+def lap_chart_stage(args: argparse.Namespace, iracing, supabase: SupabaseClient) -> int:
+    """Stage 2: add missing lap charts. The race results are already saved."""
+    # Imported here because sync_lap_charts uses this module's helpers.
+    from sync_lap_charts import sync_charts
+
+    try:
+        return sync_charts(
+            iracing,
+            supabase,
+            dry_run=args.dry_run > 0,
+            limit=args.dry_run or None,
+            rounds=args.resync,
+            window_days=_LAP_CHART_WINDOW_DAYS,
+        )
+    except (IRacingError, SupabaseError, requests.RequestException) as exc:
+        message = f"Lap charts FAILED (race results were not affected): {now_utc()} — {exc}"
+        if not args.dry_run:
+            append_log(message)
+        print(message)
+        return 1
+
+
+def sync_results(
+    args: argparse.Namespace, config: dict, iracing, supabase: SupabaseClient
+) -> int:
+    """Stage 1: curate and upsert race results. Returns 0 on success."""
+    dry_run_limit, backfill, resync = args.dry_run, args.backfill, args.resync
+    dry_run = dry_run_limit > 0
+    league_id = config["leagueId"]
     window_days = int(config.get("refreshWindowDays", _DEFAULT_REFRESH_WINDOW_DAYS))
 
     if dry_run:
@@ -354,9 +404,6 @@ def main(argv: list[str] | None = None) -> int:
         print("BACKFILL: targeting the full league history for this run.")
     if resync:
         print(f"RESYNC: re-pulling only {', '.join(map(str, resync))}.")
-
-    iracing = build_client(config)
-    supabase = build_supabase(config)
 
     print("Authenticating with iRacing (OAuth)…")
     iracing.authenticate()

@@ -5,6 +5,9 @@ For each round already in curated_rounds, newest first, this finds the sessions
 from iRacing and stores them. It only ever ADDS charts: an existing one, such as a
 manual upload, is never replaced.
 
+The nightly job (sync_races.py) runs this as its second stage, for recent rounds
+only. Run it directly to fill in older rounds or to test:
+
     python src/sync_lap_charts.py --dry-run           # newest 2 rounds, write NOTHING
     python src/sync_lap_charts.py --dry-run --round 12345
     python src/sync_lap_charts.py --limit 2           # upload for 2 rounds, then stop
@@ -16,12 +19,16 @@ which shows whether the API gives the same chart as a manual upload.
 Manually imported rounds have made-up negative IDs that iRacing doesn't know, so
 they are left out. Rounds with nothing left to do are remembered in
 state/lap_charts_done.json so they aren't fetched again every night; naming a round
-with --round checks it anyway.
+with --round checks it anyway. A round where iRacing had no usable laps for some
+session is tried again until it is a week old.
 """
 from __future__ import annotations
 
 import argparse
 import json
+from datetime import datetime, timedelta, timezone
+
+import requests
 
 from fetch_race_ids import build_client
 from iracing_client import IRacingError, load_config
@@ -31,6 +38,9 @@ from sync_races import STATE_DIR, append_log, build_supabase, now_utc
 
 DONE_FILE = STATE_DIR / "lap_charts_done.json"
 _DEFAULT_DRY_RUN_ROUNDS = 2
+
+# How long to keep retrying a round whose laps iRacing didn't have yet.
+_RETRY_DAYS = 7
 
 
 def load_done() -> set[int]:
@@ -78,10 +88,11 @@ def compare(built: list[dict], stored: list[dict]) -> str:
 
 def sync_round(
     iracing, supabase: SupabaseClient, subsession_id: int, charted: set, dry_run: bool
-) -> tuple[int, list[str]]:
-    """Handle one round. Returns (charts added, report lines)."""
+) -> tuple[int, bool, list[str]]:
+    """Handle one round. Returns (charts added, whether any session had no usable
+    laps, report lines)."""
     doc = iracing.get_subsession_result(subsession_id)
-    added = 0
+    added, skipped = 0, False
     lines: list[str] = []
     for session in list_sessions(doc):
         exists = (subsession_id, *session.key) in charted
@@ -93,6 +104,7 @@ def sync_round(
                 iracing.get_lap_chart_data(subsession_id, session.simsession_number)
             )
         except LapChartError as exc:
+            skipped = True
             lines.append(f"{prefix}skipped, {exc}")
             continue
         size = (
@@ -109,7 +121,86 @@ def sync_round(
             lines.append(f"{prefix}uploaded ({size})")
         else:
             lines.append(f"{prefix}already has a chart, left alone")
-    return added, lines
+    return added, skipped, lines
+
+
+def _older_than(start_time: str, days: int) -> bool:
+    started = datetime.fromisoformat(start_time)
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=timezone.utc)
+    return started < datetime.now(timezone.utc) - timedelta(days=days)
+
+
+def sync_charts(
+    iracing,
+    supabase: SupabaseClient,
+    *,
+    dry_run: bool = False,
+    limit: int | None = None,
+    rounds: list[int] | None = None,
+    window_days: int | None = None,
+) -> int:
+    """Add missing lap charts, newest round first. Returns 1 if any round failed.
+
+    `rounds` names the rounds to check, finished or not. Otherwise every
+    unfinished round is checked, or with `window_days` only those started that
+    recently.
+    """
+    started = {
+        row["subsession_id"]: row["start_time"]
+        for row in supabase.select(
+            CURATED_ROUNDS,
+            "subsession_id,start_time",
+            filters={"subsession_id": "gt.0"},
+            order="start_time.desc,subsession_id.desc",
+        )
+    }
+    charted = supabase.get_lap_chart_keys()
+    done = load_done()
+
+    if rounds:
+        targets = [sid for sid in started if sid in rounds]
+        for sid in sorted(set(rounds) - set(started)):
+            print(f"  WARNING: {sid} is not an iRacing round on the site; ignoring it.")
+    else:
+        targets = [
+            sid
+            for sid, start_time in started.items()
+            if sid not in done
+            and (window_days is None or not _older_than(start_time, window_days))
+        ]
+    targets = targets[:limit]
+
+    title = f"Lap charts {'DRY RUN' if dry_run else 'run'}: {now_utc()}"
+    print(
+        f"{title}\n  iRacing rounds on the site: {len(started)}. "
+        f"Charts on the site: {len(charted)}. Rounds to check: {len(targets)}."
+    )
+
+    added, failed = 0, 0
+    report: list[str] = []
+    for sid in targets:
+        try:
+            count, skipped, lines = sync_round(iracing, supabase, sid, charted, dry_run)
+        except (IRacingError, SupabaseError, requests.RequestException) as exc:
+            # One bad round must not block the rest; it stays un-done and is retried.
+            failed += 1
+            lines = [f"  {sid}: FAILED, {exc}"]
+        else:
+            added += count
+            if not dry_run and (not skipped or _older_than(started[sid], _RETRY_DAYS)):
+                done.add(sid)
+                save_done(done)
+        report += lines
+        print("\n".join(lines))
+
+    if dry_run:
+        print("DRY RUN: no lap charts were written.")
+    else:
+        summary = f"  Rounds checked: {len(targets)}. Charts uploaded: {added}. Rounds failed: {failed}."
+        append_log("\n".join([title, *report, summary]))
+        print(summary)
+    return 1 if failed else 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -122,69 +213,20 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--limit must be at least 1")
 
     config = load_config()
-    supabase = build_supabase(config)
-    rounds = [
-        row["subsession_id"]
-        for row in supabase.select(
-            CURATED_ROUNDS,
-            "subsession_id",
-            filters={"subsession_id": "gt.0"},
-            order="start_time.desc,subsession_id.desc",
-        )
-    ]
-    charted = supabase.get_lap_chart_keys()
-    done = load_done()
-
-    if args.round:
-        targets = [sid for sid in rounds if sid in args.round]
-        for sid in sorted(set(args.round) - set(rounds)):
-            print(f"  WARNING: {sid} is not an iRacing round on the site; ignoring it.")
-    else:
-        targets = [sid for sid in rounds if sid not in done]
     limit = args.limit or (_DEFAULT_DRY_RUN_ROUNDS if args.dry_run and not args.round else None)
-    targets = targets[:limit]
-
-    title = f"Lap charts {'DRY RUN' if args.dry_run else 'run'}: {now_utc()}"
-    print(
-        f"{title}\n  iRacing rounds on the site: {len(rounds)}. "
-        f"Charts on the site: {len(charted)}. Rounds to check: {len(targets)}."
+    return sync_charts(
+        build_client(config),
+        build_supabase(config),
+        dry_run=args.dry_run,
+        limit=limit,
+        rounds=args.round,
     )
-    if not targets:
-        return 0
-
-    iracing = build_client(config)
-    iracing.authenticate()
-
-    added, failed = 0, 0
-    report: list[str] = []
-    for sid in targets:
-        try:
-            count, lines = sync_round(iracing, supabase, sid, charted, args.dry_run)
-        except (IRacingError, SupabaseError) as exc:
-            # One bad round must not block the rest; it stays un-done and is retried.
-            failed += 1
-            lines = [f"  {sid}: FAILED, {exc}"]
-        else:
-            added += count
-            if not args.dry_run:
-                done.add(sid)
-                save_done(done)
-        report += lines
-        print("\n".join(lines))
-
-    if args.dry_run:
-        print("DRY RUN: nothing was written.")
-    else:
-        summary = f"  Rounds checked: {len(targets)}. Charts uploaded: {added}. Rounds failed: {failed}."
-        append_log("\n".join([title, *report, summary]))
-        print(summary)
-    return 1 if failed else 0
 
 
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (IRacingError, SupabaseError) as exc:
+    except (IRacingError, SupabaseError, requests.RequestException) as exc:
         append_log(f"Lap charts run FAILED: {now_utc()} — {exc}")
         print(f"Error: {exc}")
         raise SystemExit(1)

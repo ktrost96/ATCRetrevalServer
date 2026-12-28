@@ -310,10 +310,15 @@ archive.
 
 ## Lap charts
 
-`src/sync_lap_charts.py` uploads the lap charts people otherwise export from
-iRacing by hand. For every iRacing round on the site it finds the sessions
-(practice, qualifying, each race) without a chart, pulls their laps from
-`results/lap_chart_data` and adds them.
+The nightly job runs in two stages: race results, then the lap charts people
+otherwise export from iRacing by hand. The lap chart stage takes rounds started in
+the last 30 days, finds the sessions (practice, qualifying, each race) without a
+chart, pulls their laps from `results/lap_chart_data` and adds them. If it fails,
+the race results are already saved.
+
+`sync_races.py` passes its options on: `--dry-run` covers both stages, and
+`--resync ID ...` also adds any missing charts for those rounds. `--backfill` does
+**not** fill in old lap charts. For that, or to test, run the lap chart stage alone:
 
 ```powershell
 python src/sync_lap_charts.py --dry-run               # newest 2 rounds, writes nothing
@@ -328,15 +333,17 @@ python src/sync_lap_charts.py                         # everything still missing
   them with iRacing's data instead.
 - **Manually imported rounds** (negative IDs) are left out: iRacing doesn't know them.
 - Finished rounds are remembered in `state/lap_charts_done.json`. Use `--round` to
-  check one again, or delete the file to re-check them all.
+  check one again, or delete the file to re-check them all. An admin-deleted chart
+  can come back if its round is checked again.
+- If iRacing has no usable laps for a session, the round is retried until it is a
+  week old.
 - `src/lap_charts.py` must match ATCWeb's `src/lib/lapCharts/parse.ts`.
-
-It isn't part of `run_sync.bat` yet.
 
 ## Scheduling (nightly)
 
 On Windows, a Task Scheduler task running `run_sync.bat` nightly is the intended
-trigger. The wrapper resolves its own repo path and tees output to
+trigger. It runs `sync_races.py`, which does both stages (race results, then lap
+charts). The wrapper resolves its own repo path and tees output to
 `logs/scheduler.out`, so uncaught failures are captured even headless.
 
 ## Still open / owned elsewhere
