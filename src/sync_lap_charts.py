@@ -1,12 +1,13 @@
 """Upload iRacing lap charts for rounds that don't have them yet.
 
-For each round already in curated_rounds, newest first, this finds the sessions
-(practice, qualifying, each race) with no lap chart on the site, pulls their laps
-from iRacing and stores them. It only ever ADDS charts: an existing one, such as a
+For each round, newest first, this finds the sessions (practice, qualifying, each
+race) with no lap chart on the site, pulls their laps from iRacing and stores them.
+Rounds always come from the site's own curated_rounds, never from the iRacing
+history, so a chart can't exist without its round. It only ever ADDS charts: an existing one, such as a
 manual upload, is never replaced.
 
-The nightly job (sync_races.py) runs this as its second stage, for recent rounds
-only. Run it directly to fill in older rounds or to test:
+The nightly job (sync_races.py) runs this as its second stage, for just the races it
+has added. Run it directly to fill in the races already on the site, or to test:
 
     python src/sync_lap_charts.py --dry-run           # newest 2 rounds, write NOTHING
     python src/sync_lap_charts.py --dry-run --round 12345
@@ -18,8 +19,8 @@ which shows whether the API gives the same chart as a manual upload.
 
 Manually imported rounds have made-up negative IDs that iRacing doesn't know, so
 they are left out. Rounds with nothing left to do are remembered in
-state/lap_charts_done.json so they aren't fetched again every night; naming a round
-with --round checks it anyway. A round where iRacing had no usable laps for some
+state/lap_charts_done.json so another full run skips them; naming a round with
+--round checks it anyway. A round where iRacing had no usable laps for some
 session is tried again until it is a week old.
 """
 from __future__ import annotations
@@ -34,7 +35,14 @@ from fetch_race_ids import build_client
 from iracing_client import IRacingError, load_config
 from lap_charts import LapChartError, build_lap_chart, list_sessions
 from supabase_client import CURATED_ROUNDS, SupabaseClient, SupabaseError
-from sync_races import STATE_DIR, append_log, build_supabase, now_utc
+from sync_races import (
+    STATE_DIR,
+    append_log,
+    build_supabase,
+    load_lap_chart_queue,
+    now_utc,
+    save_lap_chart_queue,
+)
 
 DONE_FILE = STATE_DIR / "lap_charts_done.json"
 _DEFAULT_DRY_RUN_ROUNDS = 2
@@ -137,14 +145,13 @@ def sync_charts(
     *,
     dry_run: bool = False,
     limit: int | None = None,
-    rounds: list[int] | None = None,
-    window_days: int | None = None,
+    rounds: set[int] | None = None,
 ) -> int:
     """Add missing lap charts, newest round first. Returns 1 if any round failed.
 
-    `rounds` names the rounds to check, finished or not. Otherwise every
-    unfinished round is checked, or with `window_days` only those started that
-    recently.
+    `rounds` names the rounds to check, finished or not; otherwise every
+    unfinished round on the site is checked. A finished round leaves the nightly
+    job's queue.
     """
     started = {
         row["subsession_id"]: row["start_time"]
@@ -160,15 +167,13 @@ def sync_charts(
 
     if rounds:
         targets = [sid for sid in started if sid in rounds]
-        for sid in sorted(set(rounds) - set(started)):
-            print(f"  WARNING: {sid} is not an iRacing round on the site; ignoring it.")
+        absent = rounds - set(started)
+        for sid in sorted(absent):
+            print(f"  WARNING: {sid} is not an iRacing round on the site; no lap charts for it.")
+        if absent and not dry_run:
+            save_lap_chart_queue(load_lap_chart_queue() - absent)
     else:
-        targets = [
-            sid
-            for sid, start_time in started.items()
-            if sid not in done
-            and (window_days is None or not _older_than(start_time, window_days))
-        ]
+        targets = [sid for sid in started if sid not in done]
     targets = targets[:limit]
 
     title = f"Lap charts {'DRY RUN' if dry_run else 'run'}: {now_utc()}"
@@ -191,6 +196,7 @@ def sync_charts(
             if not dry_run and (not skipped or _older_than(started[sid], _RETRY_DAYS)):
                 done.add(sid)
                 save_done(done)
+                save_lap_chart_queue(load_lap_chart_queue() - {sid})
         report += lines
         print("\n".join(lines))
 
@@ -219,7 +225,7 @@ def main(argv: list[str] | None = None) -> int:
         build_supabase(config),
         dry_run=args.dry_run,
         limit=limit,
-        rounds=args.round,
+        rounds=set(args.round) if args.round else None,
     )
 
 

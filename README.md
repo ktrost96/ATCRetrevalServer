@@ -311,14 +311,16 @@ archive.
 ## Lap charts
 
 The nightly job runs in two stages: race results, then the lap charts people
-otherwise export from iRacing by hand. The lap chart stage takes rounds started in
-the last 30 days, finds the sessions (practice, qualifying, each race) without a
+otherwise export from iRacing by hand. The lap chart stage takes the races the first
+stage just added, finds the sessions (practice, qualifying, each race) without a
 chart, pulls their laps from `results/lap_chart_data` and adds them. If it fails,
-the race results are already saved.
+the race results are already saved, and the races stay in
+`state/lap_charts_queue.json` for the next night.
 
-`sync_races.py` passes its options on: `--dry-run` covers both stages, and
-`--resync ID ...` also adds any missing charts for those rounds. `--backfill` does
-**not** fill in old lap charts. For that, or to test, run the lap chart stage alone:
+`--dry-run` covers both stages, and `--resync ID ...` also adds any missing charts
+for those rounds. `--backfill` does **not** fetch charts for races already on the
+site. For that, or to test, run the lap chart stage alone. It works from the rounds
+on the site (`curated_rounds`), not the iRacing history, so every chart has a round:
 
 ```powershell
 python src/sync_lap_charts.py --dry-run               # newest 2 rounds, writes nothing

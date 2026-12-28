@@ -2,9 +2,10 @@
 
 Two stages, one iRacing login:
   STAGE 1  race results (sync_results, below)
-  STAGE 2  lap charts for recent rounds that have none (sync_lap_charts.py)
+  STAGE 2  lap charts for the races stage 1 just added (sync_lap_charts.py)
 Stage 2 starts only once stage 1 has finished, and a failure in it never undoes
-or blocks the results.
+or blocks the results. Races wait in state/lap_charts_queue.json until their charts
+are in, so a failed night is picked up by the next one.
 
 Stage 1 flow:
   1. Fetch the full league subsession-ID history from iRacing.
@@ -73,11 +74,6 @@ _DEFAULT_REFRESH_WINDOW_DAYS = 30
 # the payloads without pulling the whole history from iRacing.
 _DEFAULT_DRY_RUN_RACES = 3
 
-# Stage 2 looks at rounds started this recently. It keeps the nightly job to new
-# races: filling in the older ones is a separate, deliberate run of
-# sync_lap_charts.py.
-_LAP_CHART_WINDOW_DAYS = 30
-
 # Curated rows are small (no payload blob), so batches can be generous. Races
 # flush first, then the driver rows that reference them.
 _RACE_BATCH = 50
@@ -95,6 +91,10 @@ LOG_FILE = LOG_DIR / "sync.log"
 # immutable; safe to delete, it just costs one slow run to rebuild.
 STATE_DIR = Path(__file__).resolve().parent.parent / "state"
 NON_RACE_FILE = STATE_DIR / "non_races.json"
+
+# Races stage 1 has added whose lap charts stage 2 still has to fetch. Needed
+# because a race is only "new" on the night it is added.
+LAP_CHART_QUEUE_FILE = STATE_DIR / "lap_charts_queue.json"
 
 
 def now_utc() -> str:
@@ -138,6 +138,26 @@ def save_non_races(subsession_ids: set[int]) -> None:
         )
     except OSError as exc:
         print(f"  WARNING: could not write {NON_RACE_FILE.name} ({exc}); continuing.")
+
+
+def load_lap_chart_queue() -> set[int]:
+    """Races waiting for lap charts. Missing/corrupt file = empty."""
+    try:
+        return set(json.loads(LAP_CHART_QUEUE_FILE.read_text(encoding="utf-8"))["subsession_ids"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return set()
+
+
+def save_lap_chart_queue(subsession_ids: set[int]) -> None:
+    """Persist the queue. Never fatal: race results matter more than lap charts."""
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        LAP_CHART_QUEUE_FILE.write_text(
+            json.dumps({"updated": now_utc(), "subsession_ids": sorted(subsession_ids)}, indent=2),
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        print(f"  WARNING: could not write {LAP_CHART_QUEUE_FILE.name} ({exc}); continuing.")
 
 
 def _cutoff_iso(days: int) -> str:
@@ -359,31 +379,31 @@ def main(argv: list[str] | None = None) -> int:
     supabase = build_supabase(config)
 
     print("STAGE 1 of 2: race results")
-    code = sync_results(args, config, iracing, supabase)
+    code, synced = sync_results(args, config, iracing, supabase)
     if code:
         return code
 
     print("\nSTAGE 2 of 2: lap charts")
-    return lap_chart_stage(args, iracing, supabase)
+    return lap_chart_stage(iracing, supabase, synced, dry_run=args.dry_run > 0)
 
 
-def lap_chart_stage(args: argparse.Namespace, iracing, supabase: SupabaseClient) -> int:
-    """Stage 2: add missing lap charts. The race results are already saved."""
+def lap_chart_stage(
+    iracing, supabase: SupabaseClient, synced: set[int], dry_run: bool
+) -> int:
+    """Stage 2: lap charts for the races stage 1 handed over, plus any still queued."""
+    rounds = synced | load_lap_chart_queue()
+    if not rounds:
+        print("  No new races, so no lap charts to fetch.")
+        return 0
+
     # Imported here because sync_lap_charts uses this module's helpers.
     from sync_lap_charts import sync_charts
 
     try:
-        return sync_charts(
-            iracing,
-            supabase,
-            dry_run=args.dry_run > 0,
-            limit=args.dry_run or None,
-            rounds=args.resync,
-            window_days=_LAP_CHART_WINDOW_DAYS,
-        )
+        return sync_charts(iracing, supabase, dry_run=dry_run, rounds=rounds)
     except (IRacingError, SupabaseError, requests.RequestException) as exc:
         message = f"Lap charts FAILED (race results were not affected): {now_utc()} — {exc}"
-        if not args.dry_run:
+        if not dry_run:
             append_log(message)
         print(message)
         return 1
@@ -391,8 +411,12 @@ def lap_chart_stage(args: argparse.Namespace, iracing, supabase: SupabaseClient)
 
 def sync_results(
     args: argparse.Namespace, config: dict, iracing, supabase: SupabaseClient
-) -> int:
-    """Stage 1: curate and upsert race results. Returns 0 on success."""
+) -> tuple[int, set[int]]:
+    """Stage 1: curate and upsert race results.
+
+    Returns (exit code, races to fetch lap charts for): the races this run added,
+    or with --resync every race it re-pulled.
+    """
     dry_run_limit, backfill, resync = args.dry_run, args.backfill, args.resync
     dry_run = dry_run_limit > 0
     league_id = config["leagueId"]
@@ -471,6 +495,7 @@ def sync_results(
     uncached: set[int] = set()
     driver_rows = 0
     pending: list[tuple[dict, list[dict], list[dict]]] = []
+    chart_ids: set[int] = set()
     targets = missing + refresh
     if resync:
         # Never let a typo pull a race from outside this league into its tables.
@@ -481,7 +506,7 @@ def sync_results(
         targets = list(dict.fromkeys(sid for sid in resync if sid in history))
         if not targets:
             print("Nothing to resync.")
-            return 1
+            return 1, set()
     if dry_run:
         targets = targets[:dry_run_limit]
 
@@ -503,6 +528,11 @@ def sync_results(
 
         pending.append((race_row, result_rows, qual_rows))
         (refreshed_races if subsession_id in complete else new_races).append(race_row)
+        if resync or subsession_id not in complete:
+            chart_ids.add(subsession_id)
+            if not dry_run:
+                # Queued before the write, so a crash after it can't lose the race.
+                save_lap_chart_queue(load_lap_chart_queue() | chart_ids)
         # Only reachable via --resync: a cached "non-race" that now curates.
         if subsession_id in non_races:
             uncached.add(subsession_id)
@@ -551,11 +581,11 @@ def sync_results(
         # Don't pollute the operational history with runs that wrote nothing.
         print(report)
         print("DRY RUN: nothing written, nothing logged.")
-        return 0
+        return 0, chart_ids
     append_log(report)
     print(report)
     print(f"Run logged to {LOG_FILE}")
-    return 0
+    return 0, chart_ids
 
 
 if __name__ == "__main__":
